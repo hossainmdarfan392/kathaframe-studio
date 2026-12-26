@@ -1,0 +1,204 @@
+name: KathaFrame Smart Video Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_title:
+        description: 'Project title'
+        required: false
+        default: 'KathaFrame Edit'
+        type: string
+      release_tag:
+        description: 'Temporary input Release tag (optional)'
+        required: false
+        default: ''
+        type: string
+      audio_url:
+        description: 'Direct HTTPS URL for voiceover audio (optional)'
+        required: false
+        default: ''
+        type: string
+      video_urls_json:
+        description: 'JSON array of 1-4 HTTPS video URLs'
+        required: false
+        default: '[]'
+        type: string
+      edit_options_json:
+        description: 'JSON of subtitle preset, color grade, pacing, audio norm, progress bar, watermark & ratio'
+        required: false
+        default: '{}'
+        type: string
+
+concurrency:
+  group: kathaframe-sequential-render
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg, libass & Bengali Noto Fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-core fonts-beng
+          fc-cache -fv
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Download input media
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          AUDIO_URL: ${{ inputs.audio_url }}
+          VIDEO_URLS_JSON: ${{ inputs.video_urls_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, requests
+          from urllib.parse import urlparse
+
+          inp = pathlib.Path("inputs")
+          inp.mkdir(exist_ok=True)
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          tag = os.environ.get("RELEASE_TAG", "").strip()
+
+          def download(url: str, dest: pathlib.Path, headers=None):
+              if urlparse(url).scheme not in ("http", "https"):
+                  raise ValueError("Only http/https URLs are supported")
+              with requests.get(url, headers=headers or {}, stream=True, timeout=180) as r:
+                  r.raise_for_status()
+                  with open(dest, "wb") as f:
+                      for chunk in r.iter_content(chunk_size=1024 * 256):
+                          if chunk:
+                              f.write(chunk)
+
+          if tag:
+              r = requests.get(
+                  f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                  headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                  timeout=30,
+              )
+              r.raise_for_status()
+              audio_ok, vids = False, 0
+              for a in r.json().get("assets", []):
+                  name = a["name"].lower()
+                  hdr = {"Authorization": f"Bearer {token}", "Accept": "application/octet-stream"}
+                  if name.startswith("voice"):
+                      download(a["url"], inp / f"voice{pathlib.Path(name).suffix or '.mp3'}", hdr)
+                      audio_ok = True
+                  elif name.startswith("clip") or name.endswith((".mp4", ".mov", ".webm")):
+                      vids += 1
+                      download(a["url"], inp / f"clip_{vids}{pathlib.Path(name).suffix or '.mp4'}", hdr)
+              if not audio_ok or vids == 0:
+                  raise RuntimeError("Missing voice or video clip assets in input release.")
+          else:
+              a_url = os.environ.get("AUDIO_URL", "").strip()
+              v_urls = json.loads(os.environ.get("VIDEO_URLS_JSON", "[]") or "[]")
+              if not a_url or not v_urls:
+                  raise RuntimeError("Provide release_tag or audio_url + video_urls_json.")
+              ext = pathlib.Path(urlparse(a_url).path).suffix or ".mp3"
+              download(a_url, inp / f"voice{ext}")
+              for i, u in enumerate(v_urls[:4]):
+                  vext = pathlib.Path(urlparse(u).path).suffix or ".mp4"
+                  download(u, inp / f"clip_{i + 1}{vext}")
+          PY
+
+      - name: Render voice-matched video (single key + model fallback)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          EDIT_OPTIONS_JSON: ${{ inputs.edit_options_json }}
+        run: |
+          python3 worker.py \
+            --audio inputs/voice.* \
+            --videos inputs/clip_* \
+            --out out \
+            --options-json "$EDIT_OPTIONS_JSON"
+
+      - name: Publish final MP4, ASS, SRT & plan.json to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          TITLE: ${{ inputs.job_title }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, requests
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          title = os.environ.get("TITLE", "KathaFrame Edit")
+          tag = f"render-{run_id}"
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+          rel = requests.post(
+              f"https://api.github.com/repos/{repo}/releases",
+              headers=headers,
+              json={"tag_name": tag, "name": f"{title} (#{run_id})", "body": "Rendered with KathaFrame Studio.", "prerelease": False},
+              timeout=30,
+          )
+          rel.raise_for_status()
+          upload_url = rel.json()["upload_url"].split("{")[0]
+
+          for filename, ctype in [
+              ("output.mp4", "video/mp4"),
+              ("subtitles.ass", "text/plain"),
+              ("subtitles.srt", "text/plain"),
+              ("plan.json", "application/json"),
+          ]:
+              p = pathlib.Path("out") / filename
+              if p.exists():
+                  with open(p, "rb") as f:
+                      up = requests.post(
+                          f"{upload_url}?name={filename}",
+                          headers={"Authorization": f"Bearer {token}", "Content-Type": ctype},
+                          data=f,
+                          timeout=180,
+                      )
+                      up.raise_for_status()
+          PY
+
+      - name: Upload workflow artifact backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: kathaframe-${{ github.run_id }}
+          path: |
+            out/output.mp4
+            out/subtitles.ass
+            out/subtitles.srt
+            out/plan.json
+          retention-days: 7
+
+      # Only delete temporary input release AFTER success so failed jobs can be retried!
+      - name: Clean up temporary input release on success
+        if: success() && inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import os, requests
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+          r = requests.get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=headers, timeout=20)
+          if r.ok:
+              requests.delete(f"https://api.github.com/repos/{repo}/releases/{r.json()['id']}", headers=headers, timeout=20)
+              requests.delete(f"https://api.github.com/repos/{repo}/git/refs/tags/{tag}", headers=headers, timeout=20)
+          PY
